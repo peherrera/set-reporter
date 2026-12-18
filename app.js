@@ -37,31 +37,56 @@ async function readPhoto(blob){
  if(!(blob instanceof Blob)||!blob.size)throw Error('Foto vacía o inválida');
  try{return await fileReaderData(blob)}catch(e){return bufferData(blob)}
 }
-// Decode once, create independent JPEGs for Slides and for navigation.
-async function jpegVersions(data,sizes){
+// Different resolutions for fast navigation and for readable camera-monitor images.
+const HD_MAX=2560,HD_QUALITY=.94,THUMB_MAX=640,THUMB_QUALITY=.78,EXPORT_PROFILE=2;
+const validThumb=v=>typeof v==='string'&&v.startsWith('data:image/jpeg;base64,')&&v.length>50;
+// JPEG SOF dimensions, without decoding the full image. Existing cached copies are readable too.
+function jpegDimensions(data){
+ if(!validThumb(data))return null;
+ try{
+  const b=atob(data.slice(data.indexOf(',')+1,data.indexOf(',')+1+131072));
+  if(b.charCodeAt(0)!==255||b.charCodeAt(1)!==216)return null;
+  let p=2;
+  while(p+3<b.length){
+   if(b.charCodeAt(p++)!==255)return null;
+   while(b.charCodeAt(p)===255)p++;
+   const m=b.charCodeAt(p++);if(m===217||m===218)return null;
+   if(m===1||(m>=208&&m<=215))continue;
+   const len=(b.charCodeAt(p)<<8)|b.charCodeAt(p+1);
+   if(len<2||p+len>b.length)return null;
+   if([192,193,194,195,197,198,199,201,202,203,205,206,207].includes(m)&&len>=7){
+    const height=(b.charCodeAt(p+3)<<8)|b.charCodeAt(p+4),width=(b.charCodeAt(p+5)<<8)|b.charCodeAt(p+6);
+    return width&&height?{width,height}:null;
+   }p+=len;
+  }
+ }catch(_){}return null;
+}
+async function jpegVariants(data,specs){
  const image=new Image();
  try{
   await new Promise((ok,no)=>{const t=setTimeout(()=>no(Error('Tiempo de imagen agotado')),10000);image.onload=()=>{clearTimeout(t);ok()};image.onerror=()=>{clearTimeout(t);no(Error('Formato de imagen no legible'))};image.src=data});
   if(!image.naturalWidth||!image.naturalHeight)throw Error('Imagen sin dimensiones');
-  return sizes.map(size=>{
-   const c=document.createElement('canvas'),scale=Math.min(1,size/Math.max(image.naturalWidth,image.naturalHeight));
-   c.width=Math.max(1,Math.round(image.naturalWidth*scale));c.height=Math.max(1,Math.round(image.naturalHeight*scale));
-   try{const ctx=c.getContext('2d');if(!ctx)throw Error('Canvas no disponible');ctx.drawImage(image,0,0,c.width,c.height);const jpeg=c.toDataURL('image/jpeg',.78);if(!validThumb(jpeg))throw Error('JPEG vacío');return jpeg}finally{c.width=c.height=1}
+  return specs.map(({max,quality})=>{
+   const c=document.createElement('canvas'),scale=Math.min(1,max/Math.max(image.naturalWidth,image.naturalHeight));
+   const width=Math.max(1,Math.round(image.naturalWidth*scale)),height=Math.max(1,Math.round(image.naturalHeight*scale));c.width=width;c.height=height;
+   try{const ctx=c.getContext('2d');if(!ctx)throw Error('Canvas no disponible');ctx.drawImage(image,0,0,width,height);const jpeg=c.toDataURL('image/jpeg',quality);if(!validThumb(jpeg))throw Error('JPEG vacío');return {data:jpeg,width,height,quality}}finally{c.width=c.height=1}
   });
  }finally{image.onload=image.onerror=null;image.removeAttribute('src')}
 }
-async function preview(blob,size=640){return (await jpegVersions(await readPhoto(blob),[size]))[0]}
+async function jpegVersions(data,sizes){return (await jpegVariants(data,sizes.map(max=>({max,quality:max<=THUMB_MAX?THUMB_QUALITY:HD_QUALITY})))).map(v=>v.data)}
+async function preview(blob,size=THUMB_MAX){return (await jpegVersions(await readPhoto(blob),[size]))[0]}
+async function highResPhoto(original){const [v]=await jpegVariants(await readPhoto(original),[{max:HD_MAX,quality:HD_QUALITY}]);return v}
+function exportInfo(v){return {profile:EXPORT_PROFILE,width:v.width,height:v.height,quality:v.quality}}
 async function prepareNewPhoto(file){
  const original=await copyOriginal(file);
- // Create both durable string copies before putting the photograph in IndexedDB.
- try{const [exportJPEG,thumb]=await jpegVersions(await readPhoto(original),[1600,640]);return {original,exportJPEG,thumb}}
- catch(e){return {original,exportJPEG:null,thumb:null,error:e?.message||String(e)}}
+ try{const [large,small]=await jpegVariants(await readPhoto(original),[{max:HD_MAX,quality:HD_QUALITY},{max:THUMB_MAX,quality:THUMB_QUALITY}]);return {original,exportJPEG:large.data,thumb:small.data,info:exportInfo(large)}}
+ catch(e){return {original,exportJPEG:null,thumb:null,info:null,error:e?.message||String(e)}}
 }
-const validThumb=v=>typeof v==='string'&&v.startsWith('data:image/jpeg;base64,')&&v.length>50;
 function scheduleThumbSave(){clearTimeout(thumbTimer);thumbTimer=setTimeout(()=>{thumbTimer=null;if(db)persist()},650)}
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'&&thumbTimer){clearTimeout(thumbTimer);thumbTimer=null;if(db)persist()}});
 function thumbArray(owner,key){owner.photoThumbs??={};return owner.photoThumbs[key]??(owner.photoThumbs[key]=[])}
 function exportArray(owner,key){owner.photoExports??={};return owner.photoExports[key]??(owner.photoExports[key]=[])}
+function exportInfoArray(owner,key){owner.photoExportInfo??={};return owner.photoExportInfo[key]??(owner.photoExportInfo[key]=[])}
 function rememberThumb(owner,key,blob,index,src){const arr=owner.photos?.[key]||[];const i=arr[index]===blob?index:arr.indexOf(blob);if(i<0)return;const thumbs=thumbArray(owner,key);if(thumbs[i]!==src){thumbs[i]=src;scheduleThumbSave()}}
 async function copyOriginal(file){
  if(!(file instanceof Blob)||!file.size)throw Error('Archivo de foto vacío');
@@ -92,7 +117,46 @@ function img(owner,key,index){
 }
 async function recoverPhotos(){render();notice('Miniaturas recargadas. Si una foto falla, tocá Reintentar foto. Los originales no se modifican.')}
 function go(s){screen=s;const next=s==='edit'?{rid}:null;if((state.resume?.rid||null)!==(next?.rid||null)){state.resume=next;persist()}render();scrollTo(0,0)}let draftRevision=0;function saveDraft(){state.draft={rid,point:working};state.resume={rid};const rev=++draftRevision;notice('Borrador guardándose…');const job=persist();job.then(()=>{if(rev===draftRevision)notice('Borrador guardado localmente')},()=>{});return job} function saveReportDraft(){state.reportDraft=reportDraft;return persist()}
-function photos(parent,owner,key,max,changed,main=false){const groups=owner.photos??(owner.photos={});const thumbs=thumbArray(owner,key),exports=exportArray(owner,key);const box=el('fieldset'),legend=el('legend',key==='S'?'Fotos de scouting · 1 grande + 2 pequeñas':key==='cover'?'Fotos de portada':key==='call'?'Captura de llamado':'Cámara '+key+' · '+max+' fotos');box.append(legend);const arr=groups[key]??(groups[key]=[]);const grid=el('div','','photos');arr.forEach((blob,i)=>{const cell=el('div','',''+(main&&i===0?'primary':''));cell.append(img(owner,key,i),el('small',i===0&&main?'Principal':'Foto '+(i+1)),button('Quitar',()=>{arr.splice(i,1);thumbs.splice(i,1);exports.splice(i,1);changed();render()},'secondary'));grid.append(cell)});box.append(grid);const input=el('input');input.type='file';input.accept='image/*';input.multiple=max>1;input.disabled=arr.length>=max;input.onchange=async()=>{const files=[...input.files];if(!files.length)return;if(arr.length+files.length>max){notice('Máximo '+max+' fotos.');input.value='';return}const controls=[...app.querySelectorAll('button,input,textarea,select')].filter(e=>!e.disabled);controls.forEach(e=>e.disabled=true);notice('Guardando archivos de foto…');try{const prepared=[];for(let n=0;n<files.length;n++){notice('Preparando foto '+(n+1)+' de '+files.length+'…');prepared.push(await prepareNewPhoto(files[n]))}while(thumbs.length<arr.length)thumbs.push(null);while(exports.length<arr.length)exports.push(null);arr.push(...prepared.map(x=>x.original));thumbs.push(...prepared.map(x=>x.thumb));exports.push(...prepared.map(x=>x.exportJPEG));await changed();render();if(prepared.some(x=>x.error))notice('Fotos guardadas. Alguna no pudo preparar su copia de exportación; revisá sus miniaturas.')}catch(e){notice('Error al guardar fotos: '+(e?.message||e)+'. Revisá el punto antes de continuar.');}finally{controls.forEach(e=>e.disabled=false);input.value=''}};box.append(input);parent.append(box)}
+function photoQualityLabel(owner,key,i){
+ const stored=owner.photoExports?.[key]?.[i],info=owner.photoExportInfo?.[key]?.[i],thumb=owner.photoThumbs?.[key]?.[i];
+ if(validThumb(stored)){
+  const d=info?.width&&info?.height?info:jpegDimensions(stored);
+  const resolution=d?d.width+' × '+d.height+' px':'';
+  if(info?.profile===EXPORT_PROFILE)return resolution?(Math.max(d.width,d.height)<1280?'Resolución baja: ':'Slides: ')+resolution:'Copia para Slides';
+  return 'Copia anterior'+(resolution?' · '+resolution:'')+' · se revisará al publicar';
+ }
+ return validThumb(thumb)?'Sin copia HD · se intentará leer el original':'Calidad pendiente de comprobar';
+}
+function photos(parent,owner,key,max,changed,main=false){
+ const groups=owner.photos??(owner.photos={}),thumbs=thumbArray(owner,key),exports=exportArray(owner,key),infos=exportInfoArray(owner,key);
+ const box=el('fieldset'),legend=el('legend',key==='S'?'Fotos de scouting · 1 grande + 2 pequeñas':key==='cover'?'Fotos de portada':key==='call'?'Captura de llamado':'Cámara '+key+' · '+max+' fotos');box.append(legend);
+ const arr=groups[key]??(groups[key]=[]),grid=el('div','','photos');
+ function align(){for(const x of [thumbs,exports,infos])while(x.length<arr.length)x.push(null)}
+ arr.forEach((blob,i)=>{
+  const cell=el('div','',main&&i===0?'primary':'');const replace=el('input');replace.type='file';replace.accept='image/*';replace.hidden=true;
+  replace.onchange=async()=>{const file=replace.files?.[0];if(!file)return;
+   try{await withOutputLock(async()=>{
+    notice('Preparando reemplazo en alta calidad…');
+    const next=await prepareNewPhoto(file);if(next.error||!validThumb(next.exportJPEG))throw Error('No se pudo preparar una copia de calidad. Se conserva la foto anterior.');
+    if(arr[i]!==blob)throw Error('La foto cambió; volvé a seleccionar el reemplazo.');
+    align();const old=[arr[i],thumbs[i],exports[i],infos[i]];
+    arr[i]=next.original;thumbs[i]=next.thumb;exports[i]=next.exportJPEG;infos[i]=next.info;
+    try{await changed()}catch(e){[arr[i],thumbs[i],exports[i],infos[i]]=old;throw e}
+    render();notice('Foto reemplazada en la misma posición. Copia para Slides: '+next.info.width+' × '+next.info.height+' px.');
+   })}catch(e){notice('No se reemplazó la foto: '+(e?.message||e))}finally{replace.value=''}
+  };
+  cell.append(img(owner,key,i),el('small',i===0&&main?'Principal':'Foto '+(i+1)),el('small',photoQualityLabel(owner,key,i),'quality-label'),replace,button('Reemplazar foto',()=>replace.click(),'secondary'),button('Quitar',()=>{arr.splice(i,1);thumbs.splice(i,1);exports.splice(i,1);infos.splice(i,1);changed();render()},'secondary'));
+  grid.append(cell)
+ });box.append(grid);
+ const input=el('input');input.type='file';input.accept='image/*';input.multiple=max>1;input.disabled=arr.length>=max;
+ input.onchange=async()=>{const files=[...input.files];if(!files.length)return;if(arr.length+files.length>max){notice('Máximo '+max+' fotos.');input.value='';return}
+  try{await withOutputLock(async()=>{
+   const prepared=[];for(let n=0;n<files.length;n++){notice('Preparando foto '+(n+1)+' de '+files.length+'…');prepared.push(await prepareNewPhoto(files[n]))}
+   align();arr.push(...prepared.map(x=>x.original));thumbs.push(...prepared.map(x=>x.thumb));exports.push(...prepared.map(x=>x.exportJPEG));infos.push(...prepared.map(x=>x.info));
+   await changed();render();if(prepared.some(x=>x.error))notice('Fotos guardadas. Alguna no pudo preparar su copia de exportación; revisá sus miniaturas.')
+  })}catch(e){notice('Error al guardar fotos: '+(e?.message||e)+'. Revisá el punto antes de continuar.')}finally{input.value=''}
+ };box.append(input);parent.append(box)
+}
 // Catalog stays on this device and is included in backups, not in GitHub.
 const sceneKey=v=>String(v||'').trim().toUpperCase().replace(/^ESCENAS?\s*/,'').replace(/\s+/g,'').replace(/\.$/,'');
 function sceneMatches(value,mode){
@@ -185,36 +249,43 @@ function photoCount(node){
  if(!node||typeof node!=='object'||node instanceof Blob)return 0;
  if(Array.isArray(node))return node.reduce((n,v)=>n+photoCount(v),0);
  let n=0;for(const [key,v] of Object.entries(node)){
-  if(key==='photoThumbs'||key==='photoExports')continue;
+  if(key==='photoThumbs'||key==='photoExports'||key==='photoExportInfo')continue;
   if(key==='photos'&&v&&typeof v==='object'){for(const arr of Object.values(v))if(Array.isArray(arr))n+=arr.length}
   else n+=photoCount(v);
  }return n
 }
 async function photoForOutput(owner,key,index,backup=false){
- const original=owner.photos[key][index],stored=owner.photoExports?.[key]?.[index],thumbnail=owner.photoThumbs?.[key]?.[index];
- if(!backup&&validThumb(stored))return {data:stored,source:'stored'};
+ const original=owner.photos[key][index],stored=owner.photoExports?.[key]?.[index],thumbnail=owner.photoThumbs?.[key]?.[index],info=owner.photoExportInfo?.[key]?.[index];
+ const storedDims=info?.width&&info?.height?{width:info.width,height:info.height}:jpegDimensions(stored);
+ // The old v0.5.0 copy (1600 px) should NOT prevent upgrading a still-readable original.
+ if(!backup&&validThumb(stored)&&info?.profile===EXPORT_PROFILE)return {data:stored,source:'stored',dimensions:storedDims};
  let reason='';
  try{
-  const data=backup?await readPhoto(original):await preview(original,1600);
-  if(typeof data!=='string'||!/^data:[^,]*;base64,/.test(data)||data.length<45)throw Error('Datos de foto inválidos');
-  if(!backup){const arr=exportArray(owner,key);if(owner.photos[key][index]===original){arr[index]=data;scheduleThumbSave()}}
-  return {data,source:'original'};
+  if(backup){
+   const data=await readPhoto(original);if(typeof data!=='string'||!/^data:[^,]*;base64,/.test(data)||data.length<45)throw Error('Datos de foto inválidos');
+   return {data,source:'original'};
+  }
+  const v=await highResPhoto(original);
+  // Don't degrade an existing better copy if an imported backup contains only a reduced original.
+  if(validThumb(stored)&&storedDims&&Math.max(storedDims.width,storedDims.height)>Math.max(v.width,v.height))return {data:stored,source:'export-recovery',dimensions:storedDims};
+  if(owner.photos[key][index]===original){exportArray(owner,key)[index]=v.data;exportInfoArray(owner,key)[index]=exportInfo(v);scheduleThumbSave()}
+  return {data:v.data,source:'original',dimensions:{width:v.width,height:v.height}};
  }catch(e){reason=e?.message||String(e)}
- if(validThumb(stored))return {data:stored,source:'export-recovery'};
- if(validThumb(thumbnail))return {data:thumbnail,source:'thumbnail'};
+ if(validThumb(stored))return {data:stored,source:'export-recovery',dimensions:storedDims};
+ if(validThumb(thumbnail))return {data:thumbnail,source:'thumbnail',dimensions:jpegDimensions(thumbnail)};
  const pending=original instanceof Blob?previewCache.get(original):null;
- if(pending){try{const data=await timeout(pending,24000,'Tiempo de miniatura agotado');if(validThumb(data))return {data,source:'thumbnail'}}catch(_){}}
+ if(pending){try{const data=await timeout(pending,24000,'Tiempo de miniatura agotado');if(validThumb(data))return {data,source:'thumbnail',dimensions:jpegDimensions(data)}}catch(_){}}
  return {data:null,reason};
 }
 async function preparePackage(root,{backup=false,progress=()=>{}}={}){
- const stats={total:photoCount(root),processed:0,recovered:[],missing:[]};
+ const stats={total:photoCount(root),processed:0,recovered:[],lowResolution:[],missing:[]};
  async function walk(node,context=''){
   if(node instanceof Blob)return {$blob:await readPhoto(node)};
   if(Array.isArray(node)){const arr=[];for(const v of node)arr.push(await walk(v,context));return arr}
   if(!node||typeof node!=='object')return node;
   const out={},label=node.point||node.title||context;
   for(const [k,v] of Object.entries(node)){
-   if(!backup&&(k==='photoThumbs'||k==='photoExports'))continue;
+   if(!backup&&(k==='photoThumbs'||k==='photoExports'||k==='photoExportInfo'))continue;
    if(k==='photos'&&v&&typeof v==='object'&&!Array.isArray(v)){
     out[k]={};
     for(const [group,arr] of Object.entries(v)){
@@ -223,7 +294,8 @@ async function preparePackage(root,{backup=false,progress=()=>{}}={}){
       const name=photoLabel(node,group,i,context);progress(stats.processed+1,stats.total,name);
       const result=await photoForOutput(node,group,i,backup);stats.processed++;
       if(!result.data){stats.missing.push({name,reason:result.reason});photos.push(null);continue}
-      if(result.source==='thumbnail'||result.source==='export-recovery')stats.recovered.push({name,source:result.source});
+      if(result.source==='thumbnail'||result.source==='export-recovery')stats.recovered.push({name,source:result.source,dimensions:result.dimensions});
+      else if(!backup&&result.dimensions&&Math.max(result.dimensions.width,result.dimensions.height)<1280)stats.lowResolution.push({name,source:'low-resolution',dimensions:result.dimensions});
       photos.push({$blob:result.data});
      }out[k][group]=photos;
     }
@@ -232,11 +304,38 @@ async function preparePackage(root,{backup=false,progress=()=>{}}={}){
  }
  return {data:await walk(root),stats};
 }
-function displayPhotoList(items){return items.slice(0,12).map(x=>'• '+x.name+(x.source==='thumbnail'?' (miniatura)':x.source==='export-recovery'?' (copia para Slides)':'')).join('\n')+(items.length>12?'\n… y '+(items.length-12)+' más':'')}
+function displayPhotoList(items){return items.slice(0,12).map(x=>'• '+x.name+(x.dimensions?' · '+x.dimensions.width+' × '+x.dimensions.height+' px':'')+(x.source==='thumbnail'?' (miniatura)':x.source==='export-recovery'?' (copia anterior)':x.source==='low-resolution'?' (resolución baja)':'')).join('\n')+(items.length>12?'\n… y '+(items.length-12)+' más':'')}
 function ensureRecoverable(stats,backup=false){
- if(stats.missing.length)throw Error('No se pudo recuperar '+stats.missing.length+' foto(s), ni desde sus copias. '+(backup?'No se generó el respaldo.':'No se publicó el reporte.')+'\n'+displayPhotoList(stats.missing)+'\nRevisá únicamente esas fotos y volvé a adjuntarlas si tenés los originales.');
- if(stats.recovered.length&&!confirm('Safari no pudo leer '+stats.recovered.length+' archivo(s) original(es). Hay una copia recuperable.\n\n'+displayPhotoList(stats.recovered)+'\n\n'+(backup?'El respaldo conservará esas copias en lugar de los originales inaccesibles.':'Las fotos recuperadas desde miniaturas pueden tener menor resolución en Slides (hasta 640 px).')+'\n\n¿Continuar sin modificar los originales guardados?'))return false;
+ if(stats.missing.length)throw Error('No se pudo recuperar '+stats.missing.length+' foto(s), ni desde sus copias. '+(backup?'No se generó el respaldo.':'No se publicó el reporte.')+'\n'+displayPhotoList(stats.missing)+'\nUsá Reemplazar foto en esos puntos si tenés los originales.');
+ const review=[...stats.recovered,...(stats.lowResolution||[])];
+ if(review.length&&!confirm((backup?'Safari no pudo leer todos los originales. El respaldo conservará las copias recuperables.':'Revisá estas fotos antes de publicar: podrían no tener toda la definición del original.')+'\n\n'+displayPhotoList(review)+'\n\n'+(backup?'¿Continuar sin modificar los originales guardados?':'Podés cancelar y usar Reemplazar foto en los puntos indicados. ¿Publicar igualmente?')))return false;
  return true;
+}
+// Large reports can be reduced without reducing the number of pixels or touching stored images.
+function outgoingPhotos(data){
+ const owners=[data,...(data.points||[])],out=[];
+ for(const owner of owners)for(const arr of Object.values(owner.photos||{}))for(const pic of arr||[])if(validThumb(pic?.$blob))out.push(pic);
+ return out
+}
+async function fitUpload(data,maxBytes=24000000,ask=confirm,progress=notice){
+ let payload=JSON.stringify(data);if(payload.length<=maxBytes)return {payload,compressed:false};
+ if(!ask('El reporte pesa '+(payload.length/1000000).toFixed(1)+' MB y supera el límite de 24 MB. ¿Reducir un poco la calidad JPEG solo para este envío, manteniendo la resolución en píxeles? Las copias guardadas no se modificarán.'))return null;
+ const pics=outgoingPhotos(data).map(pic=>({pic,original:pic.$blob})).sort((a,b)=>b.original.length-a.original.length);
+ let length=payload.length;
+ for(const quality of [.88,.82]){
+  for(let i=0;i<pics.length&&length>maxBytes;i++){
+   const {pic,original}=pics[i],d=jpegDimensions(original);
+   // Don't compress low-resolution placeholders/miniatures a second time.
+   if((d&&Math.max(d.width,d.height)<1280)||original.length<100000)continue;
+   progress('Reduciendo peso sin achicar fotos · '+(i+1)+'/'+pics.length+'…');
+   const [v]=await jpegVariants(original,[{max:Infinity,quality}]);
+   if(v.data.length<pic.$blob.length){length+=v.data.length-pic.$blob.length;pic.$blob=v.data}
+  }
+  if(length<=maxBytes)break;
+ }
+ payload=JSON.stringify(data);
+ if(payload.length>maxBytes)throw Error('El reporte sigue superando 24 MB. No se redujo su resolución ni se publicó. Dividí el reporte en dos o reducí la cantidad de fotos.');
+ return {payload,compressed:true};
 }
 async function decode(x){if(x?.$blob&&typeof x.$blob==='string'){const [h,b]=x.$blob.split(',');return new Blob([Uint8Array.from(atob(b),c=>c.charCodeAt(0))],{type:h.slice(5).split(';')[0]})}if(Array.isArray(x))return Promise.all(x.map(decode));if(x&&typeof x==='object')return Object.fromEntries(await Promise.all(Object.entries(x).map(async([k,v])=>[k,await decode(v)])));return x}
 let outputBusy=false;
@@ -270,14 +369,13 @@ async function publish(r){
   const {data,stats}=await preparePackage(r,{progress:(n,total,name)=>notice('Preparando foto '+n+' de '+total+'\n'+name)});
   if(!ensureRecoverable(stats)){notice('Publicación cancelada. El reporte local se conserva.');return}
   for(const p of data.points){p.sceneSlide=sceneSlide(p.scene,data.mode);p.scene=p.sceneSlide;}
-  const payload=JSON.stringify(data);
-  if(payload.length>24000000)throw Error('Reporte demasiado grande para esta versión; no se envió.');
+  const fitted=await fitUpload(data);if(!fitted){notice('Publicación cancelada. El reporte local se conserva.');return}const {payload}=fitted;
   const f=document.createElement('form');f.method='POST';f.action=url;f.target='_blank';
   for(const [k,v] of Object.entries({key,payload})){const i=document.createElement('input');i.type='hidden';i.name=k;i.value=v;f.append(i)}
   document.body.append(f);
   const b=button('Enviar reporte a Google',()=>{f.submit();notice('Envío iniciado. Verificá el resultado en la pestaña de Google.');b.remove();f.remove();preparedSend=null});
   preparedSend={form:f,button:b};app.prepend(b);
-  notice('Reporte preparado. '+(stats.recovered.length?stats.recovered.length+' foto(s) recuperada(s). ':'')+'Tocá Enviar reporte a Google.');
+  notice('Reporte preparado. '+(fitted.compressed?'Peso reducido sin achicar las fotos. ':'')+(stats.recovered.length?stats.recovered.length+' foto(s) recuperada(s). ':'')+'Tocá Enviar reporte a Google.');
  })
 }
 
