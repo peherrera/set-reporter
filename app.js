@@ -157,33 +157,71 @@ async function firstPhotoGps(original){
  try{const gps=gpsFromImageBytes(await timeout(original.arrayBuffer(),10000,'No se pudo leer EXIF'));return gps?{status:'found',coords:gpsString(gps.latitude,gps.longitude)}:{status:'missing'}}
  catch(_){return {status:'unreadable'}}
 }
-function applyFirstPhotoGps(p,result){
- if(p.gpsFirstStatus)return;
- p.gpsFirstStatus=result.status;
- if(result.coords&&!p.coords&&p.gpsSource!=='manual'&&p.gpsSource!=='device'){p.coords=result.coords;p.gpsSource='photo'}
+// Scan each newly imported batch in selection order; only the first usable GPS wins.
+const GPS_SCAN_VERSION=1;
+const isPointPhoto=key=>['A','B','C','D','S'].includes(key);
+function canAutoGps(p){return !p.coords&&p.gpsSource!=='manual'&&p.gpsSource!=='device'}
+async function findPhotoGps(originals){
+ let unreadable=false;
+ for(const original of originals){
+  const result=await firstPhotoGps(original);
+  if(result.coords)return result;
+  if(result.status==='unreadable')unreadable=true;
+ }
+ return {status:unreadable?'unreadable':'missing'};
+}
+function applyPhotoGps(p,result){
+ if(!canAutoGps(p))return false;
+ p.gpsScanVersion=GPS_SCAN_VERSION;
+ p.gpsAutoStatus=result.status;
+ if(result.coords){p.coords=result.coords;p.gpsSource='photo'}
+ return true;
 }
 function gpsMessage(p){
- if(p.gpsSource==='photo'&&p.coords)return 'GPS automático · metadata de la primera foto.';
+ if(p.gpsSource==='photo'&&p.coords)return 'GPS automático · primera foto con coordenadas disponibles.';
  if(p.gpsSource==='device'&&p.coords)return 'GPS del dispositivo · obtenido manualmente.';
  if(p.gpsSource==='manual'||p.coords)return p.coords?'GPS ingresado manualmente.':'GPS borrado manualmente.';
- if(p.gpsFirstStatus==='missing')return 'La primera foto no tiene GPS disponible. Podés ingresarlo o tocar Obtener GPS.';
- if(p.gpsFirstStatus==='unreadable')return 'No se pudo leer el GPS de la primera foto. Usá Obtener GPS o ingresalo.';
- if(p.gpsFirstStatus==='unknown')return 'Punto anterior: no se puede determinar qué cámara recibió la primera foto. Usá Obtener GPS o ingresalo.';
- return 'Se completará con el GPS de la primera foto, si contiene esa metadata.';
+ if(p.gpsAutoStatus==='missing')return 'Las fotos revisadas no tienen GPS. Se buscará en las próximas fotos, o podés tocar Obtener GPS.';
+ if(p.gpsAutoStatus==='unreadable')return 'No se encontró GPS y alguna foto no se pudo leer. Se buscará en las próximas fotos, o podés tocar Obtener GPS.';
+ return 'Se completará con la primera foto del punto que tenga coordenadas EXIF.';
 }
-// For older reports, only infer the first image if exactly one group has images.
-const legacyGpsJobs=new WeakSet();
+// Recover older points without GPS once. Older versions did not record the order
+// between cameras, so use the displayed group order only for these legacy points.
+const legacyGpsJobs=new WeakMap();
+function pointOriginals(p){
+ return ['A','B','C','D','S'].flatMap(key=>Array.isArray(p.photos?.[key])?p.photos[key]:[]);
+}
+function ensureExistingPointGps(p){
+ if(!canAutoGps(p)||p.gpsScanVersion===GPS_SCAN_VERSION)return Promise.resolve(false);
+ if(legacyGpsJobs.has(p))return legacyGpsJobs.get(p);
+ const originals=pointOriginals(p);if(!originals.length)return Promise.resolve(false);
+ const job=(async()=>{
+  const result=await findPhotoGps(originals);
+  // Never modify an abandoned editor or apply a result to changed photographs.
+  const current=pointOriginals(p);
+  if(screen!=='edit'||working!==p||!canAutoGps(p)||current.length!==originals.length||current.some((v,i)=>v!==originals[i]))return false;
+  return applyPhotoGps(p,result);
+ })().finally(()=>legacyGpsJobs.delete(p));
+ legacyGpsJobs.set(p,job);
+ return job;
+}
 function recoverLegacyGps(p,ch,input,hint){
- if(p.gpsFirstStatus||p.coords||p.gpsSource||legacyGpsJobs.has(p))return;
- const groups=Object.values(p.photos||{}).filter(a=>Array.isArray(a)&&a.length);
- if(!groups.length)return;
- if(groups.length!==1){p.gpsFirstStatus='unknown';hint.textContent=gpsMessage(p);ch();return}
- const first=groups[0][0];if(!(first instanceof Blob))return;
- legacyGpsJobs.add(p);
- void firstPhotoGps(first).then(result=>{
-  if(screen!=='edit'||working!==p||p.gpsFirstStatus||p.coords||p.gpsSource||groups[0][0]!==first)return;
-  applyFirstPhotoGps(p,result);if(input.isConnected){input.value=p.coords||'';hint.textContent=gpsMessage(p)}else{const current=document.getElementById('pointGps');const status=document.getElementById('pointGpsStatus');if(current)current.value=p.coords||'';if(status)status.textContent=gpsMessage(p)}ch()
- }).finally(()=>legacyGpsJobs.delete(p));
+ if(!canAutoGps(p)||p.gpsScanVersion===GPS_SCAN_VERSION||!pointOriginals(p).length)return;
+ hint.textContent='Buscando coordenadas en las fotos guardadas…';
+ // Save any recovered data only while this is still the active editor.
+ void ensureExistingPointGps(p).then(changed=>{
+  if(!changed||screen!=='edit'||working!==p)return;
+  const field=input.isConnected?input:document.getElementById('pointGps');
+  const status=hint.isConnected?hint:document.getElementById('pointGpsStatus');
+  if(field)field.value=p.coords||'';
+  if(status)status.textContent=gpsMessage(p);
+  ch();
+ }).catch(e=>notice('No se pudo recuperar GPS: '+(e?.message||e)));
+}
+async function scanNewPointPhotos(p,originals){
+ if(!canAutoGps(p)||!originals.length)return;
+ notice('Buscando GPS en las fotos nuevas…');
+ applyPhotoGps(p,await findPhotoGps(originals));
 }
 
 function scheduleThumbSave(){clearTimeout(thumbTimer);thumbTimer=setTimeout(()=>{thumbTimer=null;if(db)persist()},650)}
@@ -243,9 +281,12 @@ function photos(parent,owner,key,max,changed,main=false){
     notice('Preparando reemplazo en alta calidad…');
     const next=await prepareNewPhoto(file);if(next.error||!validThumb(next.exportJPEG))throw Error('No se pudo preparar una copia de calidad. Se conserva la foto anterior.');
     if(arr[i]!==blob)throw Error('La foto cambió; volvé a seleccionar el reemplazo.');
+    if(isPointPhoto(key))await ensureExistingPointGps(owner);
     align();const old=[arr[i],thumbs[i],exports[i],infos[i]];
+    const gpsBefore={};for(const k of ['coords','gpsSource','gpsScanVersion','gpsAutoStatus'])gpsBefore[k]=owner[k];
+    if(isPointPhoto(key))await scanNewPointPhotos(owner,[next.original]);
     arr[i]=next.original;thumbs[i]=next.thumb;exports[i]=next.exportJPEG;infos[i]=next.info;
-    try{await changed()}catch(e){[arr[i],thumbs[i],exports[i],infos[i]]=old;throw e}
+    try{await changed()}catch(e){[arr[i],thumbs[i],exports[i],infos[i]]=old;for(const [k,v] of Object.entries(gpsBefore)){if(v===undefined)delete owner[k];else owner[k]=v}throw e}
     render();notice('Foto reemplazada en la misma posición. Copia para Slides: '+next.info.width+' × '+next.info.height+' px.');
    })}catch(e){notice('No se reemplazó la foto: '+(e?.message||e))}finally{replace.value=''}
   };
@@ -256,10 +297,10 @@ function photos(parent,owner,key,max,changed,main=false){
  input.onchange=async()=>{const files=[...input.files];if(!files.length)return;if(arr.length+files.length>max){notice('Máximo '+max+' fotos.');input.value='';return}
   try{await withOutputLock(async()=>{
    const prepared=[];for(let n=0;n<files.length;n++){notice('Preparando foto '+(n+1)+' de '+files.length+'…');prepared.push(await prepareNewPhoto(files[n]))}
-   // The first uploaded photo is chronological across camera groups, not camera A by default.
-   if(!['cover','call'].includes(key)&&!owner.gpsFirstStatus&&!Object.values(groups).some(a=>Array.isArray(a)&&a.length)){
-    notice('Leyendo ubicación de la primera foto…');
-    applyFirstPhotoGps(owner,await firstPhotoGps(prepared[0].original));
+   // Chronological across uploads: if earlier pictures had no GPS, try every new original.
+   if(isPointPhoto(key)){
+    await ensureExistingPointGps(owner);
+    await scanNewPointPhotos(owner,prepared.map(x=>x.original));
    }
    align();arr.push(...prepared.map(x=>x.original));thumbs.push(...prepared.map(x=>x.thumb));exports.push(...prepared.map(x=>x.exportJPEG));infos.push(...prepared.map(x=>x.info));
    await changed();render();if(prepared.some(x=>x.error))notice('Fotos guardadas. Alguna no pudo preparar su copia de exportación; revisá sus miniaturas.')
@@ -341,13 +382,31 @@ function sceneField(parent,p,mode,ch){
  if(update(true))ch();
 }
 
-function home(){app.append(el('h2','Reportes locales'),row(button('+ VFX',()=>newReport('vfx')),button('+ Scouting',()=>newReport('scout'))));if(state.reportDraft)app.append(button('Continuar portada pendiente',()=>{reportDraft=state.reportDraft;go('report')}));if(state.draft)app.append(button('Continuar punto pendiente',()=>{rid=state.draft.rid;working=state.draft.point;go('edit')}));for(const r of state.reports){const a=el('article');a.append(el('small',r.mode==='vfx'?'VFX · Jornada '+r.day:'SCOUTING'),el('h2',r.title||'Sin título'),el('p',`${r.date} · ${r.points.length} puntos`),button('Abrir reporte',()=>{rid=r.id;go('list')}));app.append(a)}app.append(catalogPanel(),syncSettings());app.append(button('Exportar respaldo completo',exportAll,'secondary'));const input=el('input');input.type='file';input.accept='.json,application/json';input.onchange=async()=>{try{const raw=JSON.parse(await input.files[0].text());const imported=await decode(raw);if(!Array.isArray(imported.reports))throw Error('Formato no reconocido');if(!confirm('Importar como copias nuevas, sin borrar lo existente?'))return;if(!state.sceneCatalog&&imported.sceneCatalog?.format==='set-reporter-scenes-v1')state.sceneCatalog=imported.sceneCatalog;for(const r of imported.reports){r.id=uid();r.points.forEach(p=>p.id=uid());state.reports.push(r)}await persist();render()}catch(e){notice('Importación fallida: '+e.message)}};app.append(el('label','Importar respaldo'),input,el('p','Datos locales. Sincronizá desde el listado de puntos. Exportá respaldos regularmente.','muted'))}
+// Delete only the selected local report, including its own drafts; never call the backend.
+async function deleteLocalReport(id){
+ const r=state.reports.find(x=>x.id===id);if(!r)return;
+ const hasDraft=state.draft?.rid===id||state.reportDraft?.id===id;
+ const title=r.title||'Sin título';
+ if(!confirm('¿Eliminar el reporte «'+title+'» ('+(r.date||'sin fecha')+') de este dispositivo?\n\nSe borrarán sus '+r.points.length+' puntos y sus fotos locales.'+(hasDraft?' También se borrarán sus borradores pendientes.':'')+'\n\nNo se borrará ninguna presentación publicada en Google Slides ni sus fotos de Drive. Esta acción no se puede deshacer desde la app; exportá un respaldo antes si lo necesitás.'))return;
+ return withOutputLock(async()=>{
+  const before={reports:state.reports,draft:state.draft,reportDraft:state.reportDraft,resume:state.resume};
+  state.reports=state.reports.filter(x=>x.id!==id);
+  if(state.draft?.rid===id)state.draft=null;
+  if(state.reportDraft?.id===id)state.reportDraft=null;
+  if(state.resume?.rid===id)state.resume=null;
+  try{await persist()}catch(e){Object.assign(state,before);throw Error('No se eliminó el reporte: '+(e?.message||e))}
+  if(rid===id){rid=null;working=null}
+  if(reportDraft?.id===id)reportDraft=null;
+  render();notice('Reporte eliminado de este dispositivo. Google Slides y Drive no se modificaron.');
+ });
+}
+function home(){app.append(el('h2','Reportes locales'),row(button('+ VFX',()=>newReport('vfx')),button('+ Scouting',()=>newReport('scout'))));if(state.reportDraft)app.append(button('Continuar portada pendiente',()=>{reportDraft=state.reportDraft;go('report')}));if(state.draft)app.append(button('Continuar punto pendiente',()=>{rid=state.draft.rid;working=state.draft.point;go('edit')}));for(const r of state.reports){const a=el('article');a.append(el('small',r.mode==='vfx'?'VFX · Jornada '+r.day:'SCOUTING'),el('h2',r.title||'Sin título'),el('p',`${r.date} · ${r.points.length} puntos`),button('Abrir reporte',()=>{rid=r.id;go('list')}),button('Eliminar reporte',()=>deleteLocalReport(r.id),'danger'));app.append(a)}app.append(catalogPanel(),syncSettings());app.append(button('Exportar respaldo completo',exportAll,'secondary'));const input=el('input');input.type='file';input.accept='.json,application/json';input.onchange=async()=>{try{const raw=JSON.parse(await input.files[0].text());const imported=await decode(raw);if(!Array.isArray(imported.reports))throw Error('Formato no reconocido');if(!confirm('Importar como copias nuevas, sin borrar lo existente?'))return;if(!state.sceneCatalog&&imported.sceneCatalog?.format==='set-reporter-scenes-v1')state.sceneCatalog=imported.sceneCatalog;for(const r of imported.reports){r.id=uid();r.points.forEach(p=>p.id=uid());state.reports.push(r)}await persist();render()}catch(e){notice('Importación fallida: '+e.message)}};app.append(el('label','Importar respaldo'),input,el('p','Datos locales. Sincronizá desde el listado de puntos. Exportá respaldos regularmente.','muted'))}
 function defaultReportTitle(mode){return mode==='vfx'?'LC_VFX_Rep_Rodaje_###_Locaciones':'LC_VFX_Rep_ScoutTec###_Locaciones'}
 function newReport(mode){if(state.reportDraft&&!confirm('Reemplazar portada pendiente?'))return;reportDraft={id:uid(),mode,title:defaultReportTitle(mode),day:'',date:today(),supervisor:'Pablo E. Herrera',locations:'',general:'',drive:'',continuity:'',cameraReport:'',photos:{},points:[]};saveReportDraft();go('report')}
 function reportForm(){const r=reportDraft;app.append(button('← Inicio',()=>go('home'),'secondary'),el('h2',r.mode==='vfx'?'Reporte VFX':'Reporte de scouting'));const ch=saveReportDraft;field(app,r,'title','Título',{change:ch});if(r.mode==='vfx')field(app,r,'day','Jornada',{change:ch});field(app,r,'date','Fecha',{type:'date',change:ch});field(app,r,'supervisor','Supervisor',{change:ch});if(r.mode==='scout')field(app,r,'locations','Locaciones (una por línea)',{rows:4,change:ch});field(app,r,'general','Notas generales',{rows:6,change:ch});if(r.mode==='vfx'){for(const [k,l] of [['drive','Link Drive'],['continuity','Reporte continuidad'],['cameraReport','Reporte cámara']])field(app,r,k,l,{change:ch});photos(app,r,'call',1,ch);photos(app,r,'cover',5,ch,true)}app.append(button('Guardar reporte',async()=>{if(!r.title.trim()||!r.date)return notice('Completá título y fecha.');const idx=state.reports.findIndex(x=>x.id===r.id);if(idx<0)state.reports.push(r);else state.reports[idx]=r;rid=r.id;state.reportDraft=null;await persist();go('list')}))}
 function list(){const r=report();app.append(button('← Reportes',()=>go('home'),'secondary'),el('h2',r.title),el('p',`${r.date} · ${r.points.length} puntos · guardado local`),row(button('Editar portada',()=>{reportDraft=clone(r);saveReportDraft();go('report')},'secondary'),button('+ Nuevo punto',()=>startPoint())));app.append(button('Publicar en Google Slides',()=>publish(r)),syncSettings(),button('Recuperar fotografías',recoverPhotos,'secondary'));if(state.draft?.rid===rid)app.append(button('Continuar borrador',()=>{working=state.draft.point;go('edit')}));r.points.forEach((p,i)=>{const a=el('article'),head=el('div','','row'),firstKey=Object.keys(p.photos||{}).find(k=>p.photos[k]?.length);if(firstKey){const t=el('div','','thumb');t.append(img(p,firstKey,0));head.append(t)}const info=el('div');info.append(el('strong',`${i+1}. ${p.point}`),el('p',`${p.scene||''} · Local`,'muted'));head.append(info);a.append(head,row(button('Editar',()=>startPoint(p)),button('Duplicar',()=>{const copy=clone(p);copy.id=uid();copy.point+=' (copia)';startPoint(copy)},'secondary')),row(button('↑',async()=>{if(i>0){[r.points[i-1],r.points[i]]=[r.points[i],r.points[i-1]];await persist();render()}},'secondary'),button('↓',async()=>{if(i<r.points.length-1){[r.points[i+1],r.points[i]]=[r.points[i],r.points[i+1]];await persist();render()}},'secondary'),button('Eliminar',async()=>{if(confirm('Eliminar este punto?')){r.points.splice(i,1);await persist();render()}},'danger')));app.append(a)})}
 function startPoint(p){if(state.draft&&!confirm('Reemplazar el borrador pendiente?'))return;working=p?clone(p):{id:uid(),point:'',location:'',scene:'',count:report().points.at(-1)?.count||'1',lens:'',serial:'',movement:'',height:'',type:'',notes:'',hdri:false,ball:false,witness:false,offset:'',wcam:'',coords:'',time:new Date().toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'}),photos:{}};saveDraft();go('edit')}
-function edit(){const p=working,r=report(),ch=saveDraft;p.camera??='ARRI Alexa 35 RAW 4.6K 27.99 × 19.22 mm';app.append(button('← Puntos (conservar borrador)',()=>go('list'),'secondary'),el('h2','Editar punto'),button('Recuperar fotografías',recoverPhotos,'secondary'));field(app,p,'point','Nombre del punto',{change:ch});sceneField(app,p,r.mode,ch);if(r.mode==='vfx'){const l=el('label','Cantidad de cámaras'),s=el('select');for(let i=1;i<=4;i++){const o=el('option',String(i));o.value=i;s.append(o)}s.value=p.count;s.onchange=()=>{if(Object.entries(p.photos).some(([k,v])=>v.length>(caps[s.value]['ABCD'.indexOf(k)]||0))){s.value=p.count;return notice('Quitá fotos antes de cambiar cantidad de cámaras.')}p.count=s.value;ch();render()};l.append(s);app.append(l);caps[p.count].forEach((n,i)=>photos(app,p,'ABCD'[i],n,ch,p.count==='1'));for(const [k,l] of [['camera','Cámara'],['lens','Lente / Objetivo'],['serial','N° serie del lente'],['movement','Movimiento de cámara'],['height','Altura'],['time','Hora de captura']])field(app,p,k,l,{change:ch});for(const [k,l] of [['hdri','HDRI'],['ball','Bola'],['witness','Witness cam'],['photogrammetry','Fotogrametría'],['lidar','Scan 3D / LiDAR de iPhone'],['measurements','Medidas']])field(app,p,k,l,{type:'checkbox',change:()=>{ch();if(k==='witness')render()}});if(p.witness){field(app,p,'offset','Offset X Y Z (cm)',{change:ch,placeholder:'x3 y4 z13'});field(app,p,'wcam','Modelo Witness',{change:ch})}}else photos(app,p,'S',3,ch,true);field(app,p,'type','Tipo VFX',{change:ch});field(app,p,'notes',r.mode==='scout'?'VFX NOTES':'Notas',{rows:6,change:ch});const gpsHint=el('small',gpsMessage(p),'muted');gpsHint.id='pointGpsStatus';const gpsInput=field(app,p,'coords','GPS (latitud, longitud)',{change:()=>{p.gpsSource='manual';gpsHint.textContent=gpsMessage(p);ch()},placeholder:'Ej. -32.946820, -60.639320'});gpsInput.id='pointGps';app.append(gpsHint,button('Obtener GPS',()=>{if(!navigator.geolocation)return notice('GPS no disponible.');navigator.geolocation.getCurrentPosition(pos=>{if(screen!=='edit'||working!==p)return;p.coords=gpsString(pos.coords.latitude,pos.coords.longitude);p.gpsSource='device';ch();render()},e=>notice(e.message),{enableHighAccuracy:true,timeout:20000})},'secondary'));recoverLegacyGps(p,ch,gpsInput,gpsHint);const save=async action=>{if(!p.point.trim())return notice('Ingresá el nombre del punto.');const i=r.points.findIndex(x=>x.id===p.id);if(i<0)r.points.push(clone(p));else r.points[i]=clone(p);if(action==='stay'){state.draft={rid,point:p};state.resume={rid};await persist();notice('Punto guardado. Podés seguir editando.');return}state.draft=null;state.resume=null;await persist();if(action==='new')startPoint();else go('list')};app.append(button('Guardar y seguir editando',()=>save('stay')),button('Guardar y volver al listado',()=>save('list'),'secondary'),button('Guardar y crear nuevo punto',()=>save('new'),'secondary'),button('Descartar borrador',async()=>{if(confirm('Descartar cambios sin guardar?')){state.draft=null;state.resume=null;await persist();go('list')}},'danger'))}
+function edit(){const p=working,r=report(),ch=saveDraft;p.camera??='ARRI Alexa 35 RAW 4.6K 27.99 × 19.22 mm';app.append(button('← Puntos (conservar borrador)',()=>go('list'),'secondary'),el('h2','Editar punto'),button('Recuperar fotografías',recoverPhotos,'secondary'));field(app,p,'point','Nombre del punto',{change:ch});sceneField(app,p,r.mode,ch);if(r.mode==='vfx'){const l=el('label','Cantidad de cámaras'),s=el('select');for(let i=1;i<=4;i++){const o=el('option',String(i));o.value=i;s.append(o)}s.value=p.count;s.onchange=()=>{if(Object.entries(p.photos).some(([k,v])=>v.length>(caps[s.value]['ABCD'.indexOf(k)]||0))){s.value=p.count;return notice('Quitá fotos antes de cambiar cantidad de cámaras.')}p.count=s.value;ch();render()};l.append(s);app.append(l);caps[p.count].forEach((n,i)=>photos(app,p,'ABCD'[i],n,ch,p.count==='1'));for(const [k,l] of [['camera','Cámara'],['lens','Lente / Objetivo'],['serial','N° serie del lente'],['movement','Movimiento de cámara'],['height','Altura'],['time','Hora de captura']])field(app,p,k,l,{change:ch});for(const [k,l] of [['hdri','HDRI'],['ball','Bola'],['witness','Witness cam'],['photogrammetry','Fotogrametría'],['lidar','Scan 3D / LiDAR de iPhone'],['measurements','Medidas']])field(app,p,k,l,{type:'checkbox',change:()=>{ch();if(k==='witness')render()}});if(p.witness){field(app,p,'offset','Offset X Y Z (cm)',{change:ch,placeholder:'x3 y4 z13'});field(app,p,'wcam','Modelo Witness',{change:ch})}}else photos(app,p,'S',3,ch,true);field(app,p,'type','Tipo VFX',{change:ch});field(app,p,'notes',r.mode==='scout'?'VFX NOTES':'Notas',{rows:6,change:ch});const gpsHint=el('small',gpsMessage(p),'muted');gpsHint.id='pointGpsStatus';const gpsInput=field(app,p,'coords','GPS (latitud, longitud)',{change:()=>{p.gpsSource='manual';gpsHint.textContent=gpsMessage(p);ch()},placeholder:'Ej. -32.946820, -60.639320'});gpsInput.id='pointGps';app.append(gpsHint,button('Obtener GPS',()=>{if(!navigator.geolocation)return notice('GPS no disponible.');navigator.geolocation.getCurrentPosition(pos=>{if(screen!=='edit'||working!==p)return;p.coords=gpsString(pos.coords.latitude,pos.coords.longitude);p.gpsSource='device';ch();render()},e=>notice(e.message),{enableHighAccuracy:true,timeout:20000})},'secondary'));recoverLegacyGps(p,ch,gpsInput,gpsHint);const save=async action=>{if(!p.point.trim())return notice('Ingresá el nombre del punto.');if(canAutoGps(p)&&legacyGpsJobs.has(p)){notice('Terminando de buscar GPS…');await legacyGpsJobs.get(p);if(screen!=='edit'||working!==p)return;}const i=r.points.findIndex(x=>x.id===p.id);if(i<0)r.points.push(clone(p));else r.points[i]=clone(p);if(action==='stay'){state.draft={rid,point:p};state.resume={rid};await persist();notice('Punto guardado. Podés seguir editando.');return}state.draft=null;state.resume=null;await persist();if(action==='new')startPoint();else go('list')};app.append(button('Guardar y seguir editando',()=>save('stay')),button('Guardar y volver al listado',()=>save('list'),'secondary'),button('Guardar y crear nuevo punto',()=>save('new'),'secondary'),button('Descartar borrador',async()=>{if(confirm('Descartar cambios sin guardar?')){state.draft=null;state.resume=null;await persist();go('list')}},'danger'))}
 function render(){clear();({home,list,report:reportForm,edit}[screen])()}
 // Stable JPEG copies are authoritative for Slides, while backup prefers original bytes.
 function photoLabel(owner,group,index,context){

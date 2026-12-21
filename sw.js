@@ -1,5 +1,5 @@
-const CACHE='set-reporter-052';
-const ASSETS=['index.html','app.js?v=052','manifest.json','icon.png','sw.js'];
+const CACHE='set-reporter-053';
+const ASSETS=['index.html','app.js?v=053','manifest.json','icon.png','sw.js'];
 async function refresh(){const responses=await Promise.all(ASSETS.map(async path=>{const url=new URL(path,self.registration.scope);const r=await fetch(url,{cache:'reload'});if(!r.ok)throw Error('No se pudo descargar '+path);return [url.href,r]}));const cache=await caches.open(CACHE);await Promise.all(responses.map(([url,r])=>cache.put(url,r)));}
 self.addEventListener('install',e=>e.waitUntil(refresh().then(()=>self.skipWaiting())));
 self.addEventListener('activate',e=>e.waitUntil((async()=>{for(const k of await caches.keys())if(k.startsWith('set-reporter-')&&k!==CACHE)await caches.delete(k);await self.clients.claim()})()));
